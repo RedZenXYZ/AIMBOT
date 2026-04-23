@@ -17,6 +17,7 @@ local SETTING = {
 	["MAX_DISTANCE"]    = 500,
 
 	["FOCUS_PART"]      = "Head",
+	["MODE"] = "Ignore",
 
 	["AUTO_FIRE"]       = false,
 	["AUTOFIRE_RADIUS"] = 20,
@@ -32,7 +33,6 @@ local Parts = {
 }
 
 local TOGGLE = false
-getgenv().IsAiming = false
 
 local IgnoreTeams     = {}
 local SelectedPlayers = {}
@@ -169,7 +169,7 @@ local function getClosestTarget()
 	-- Players
 	for _,other in ipairs(Players:GetPlayers()) do
 		if other ~= player
-			and not table.find(SelectedPlayers, other)
+			and (SETTING["MODE"] == "Ignore" and not table.find(SelectedPlayers, other) or table.find(SelectedPlayers, other))
 			and other.Character
 			and isAlive(other.Character)
 			and isEnemy(other) then
@@ -306,6 +306,12 @@ for _, team in game:GetService("Teams"):GetTeams() do
 	addInsertSelect(IgnoreTeams, team_name)
 end
 
+local ModeBtn; ModeBtn = addButton("Mode: " .. SETTING["MODE"], function()
+	local mode = SETTING["MODE"] == "Ignore" and "Select" or "Ignore"
+	ModeBtn.Text = "Mode: " .. mode
+	SETTING["MODE"] = mode
+end)
+
 local SelectedPlayersList = addSelected("Selected Players")
 for _,plr in Players:GetPlayers() do
 	addInsertSelect(SelectedPlayers, plr).Text = plr.DisplayName .. " (" .. plr.Name .. ")"
@@ -349,7 +355,6 @@ local AIMING = RunService.RenderStepped:Connect(function()
 
 	local closestHead = getClosestTarget()
 	if closestHead then
-		getgenv().IsAiming = true
 		local dir = (closestHead.Position - camera.CFrame.Position).Unit
 
 		camera.CFrame = camera.CFrame:Lerp(
@@ -359,7 +364,6 @@ local AIMING = RunService.RenderStepped:Connect(function()
 
 		UserInputService.MouseDeltaSensitivity = SETTING["SLOW_SENS"]
 	else
-		getgenv().IsAiming = false
 		UserInputService.MouseDeltaSensitivity = SETTING["BASE_SENS"]
 	end
 end)
