@@ -1,0 +1,418 @@
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Workspace = game:GetService("Workspace")
+
+local player = Players.LocalPlayer
+local camera = Workspace.CurrentCamera
+
+local rayParams = RaycastParams.new()
+rayParams.FilterType = Enum.RaycastFilterType.Blacklist
+
+local SETTING = {
+	["BASE_SENS"]       = 1,
+	["SLOW_SENS"]       = 0.6,
+	["ASSIST_RADIUS"]   = 35,
+	["ASSIST_STRENGTH"] = 1,
+	["MAX_DISTANCE"]    = 500,
+
+	["FOCUS_PART"]      = "Head",
+
+	["AUTO_FIRE"]       = false,
+	["AUTOFIRE_RADIUS"] = 20,
+	["USE_TEAMS"]       = false,
+	["RAYCAST"]         = true,
+	["TARGET_NPCS"]     = false
+}
+
+local Parts = {
+	"Head",
+	"HumanoidRootPart",
+	"PrimaryPart"
+}
+
+local TOGGLE = false
+getgenv().IsAiming = false
+
+local IgnoreTeams     = {}
+local SelectedPlayers = {}
+local SelectableTeams = {}
+local npcs_table      = {}
+
+---+ [ FILE ] +---
+
+local NPC_FOLDERS_FILE = "AIM_Assist_NPCFolders"
+
+function MakeFolder(Name)
+	local success = pcall(function() listfiles(Name) end)
+	if not success then makefolder(Name) end
+end
+
+function jsonencode(Table)
+	return game:GetService("HttpService"):JSONEncode(Table)
+end
+
+function jsondecode(TableString)
+	return game:GetService("HttpService"):JSONDecode(TableString)
+end
+
+-- Load main settings
+if isfile("AIM_Assist") then
+	SETTING = jsondecode(readfile("AIM_Assist"))
+	warn("Settings loaded!")
+else
+	warn("Settings file not found, creating...")
+	writefile("AIM_Assist", jsonencode(SETTING))
+end
+
+-- Load NPC folders for this GameID
+local function LoadNPCFolders()
+	if not isfile(NPC_FOLDERS_FILE) then
+		warn("NPC folders file not found, creating...")
+		writefile(NPC_FOLDERS_FILE, jsonencode({}))
+		return
+	end
+
+	local data = jsondecode(readfile(NPC_FOLDERS_FILE))
+	local gameKey = tostring(game.GameId)
+	local paths = data[gameKey]
+
+	if paths then
+		for _, path in ipairs(paths) do
+			local folder = loadstring("return " .. path)()
+			if folder then
+				table.insert(npcs_table, folder)
+				warn("Loaded NPC folder: " .. path)
+			end
+		end
+	end
+end
+
+-- Save an NPC folder path for this GameID
+local function SaveNPCFolder(path)
+	local data = {}
+
+	if isfile(NPC_FOLDERS_FILE) then
+		data = jsondecode(readfile(NPC_FOLDERS_FILE))
+	end
+
+	local gameKey = tostring(game.GameId)
+
+	if not data[gameKey] then
+		data[gameKey] = {}
+	end
+
+	-- Avoid duplicates
+	if not table.find(data[gameKey], path) then
+		table.insert(data[gameKey], path)
+		writefile(NPC_FOLDERS_FILE, jsonencode(data))
+		warn("Saved NPC folder '" .. path .. "' for GameID " .. gameKey)
+	else
+		warn("NPC folder '" .. path .. "' already saved for this game.")
+	end
+end
+LoadNPCFolders()
+
+---+ [ FUNCTIONs ] +---
+
+local function GetNPCFolder(path)
+	return loadstring("return " .. path or "nil")()
+end
+
+local function isAlive(character)
+	if not character then return end
+	local humanoid = character:FindFirstChildOfClass("Humanoid")
+	return humanoid and humanoid.Health > 0
+end
+
+local function isEnemy(otherPlayer)
+	if not SETTING["USE_TEAMS"] then
+		return true
+	end
+	return otherPlayer.Team ~= player.Team
+		and not table.find(IgnoreTeams, tostring(otherPlayer.Team))
+end
+
+local function getNPCs()
+	local npcs = {}
+	for _, folder in ipairs(npcs_table) do
+		for _, model in ipairs(folder:GetChildren()) do
+			if model:IsA("Model") and not Players:GetPlayerFromCharacter(model) then
+				local humanoid = model:FindFirstChildOfClass("Humanoid")
+				if humanoid and humanoid.Health > 0 then
+					table.insert(npcs, model)
+				end
+			end
+		end
+	end
+	return npcs
+end
+
+local function hasLineOfSight(targetPart)
+	if not SETTING["RAYCAST"] then return true end
+	rayParams.FilterDescendantsInstances = { player.Character }
+
+	local origin    = camera.CFrame.Position
+	local direction = targetPart.Position - origin
+	local result    = Workspace:Raycast(origin, direction, rayParams)
+
+	if not result then return true end
+	return result.Instance:IsDescendantOf(targetPart.Parent)
+end
+
+local function getClosestTarget()
+	local closestHead = nil
+	local closestDist = SETTING["ASSIST_RADIUS"]
+	local center      = Vector2.new(camera.ViewportSize.X / 2, camera.ViewportSize.Y / 2)
+	local maxDist     = SETTING["MAX_DISTANCE"]
+
+	-- Players
+	for _,other in ipairs(Players:GetPlayers()) do
+		if other ~= player
+			and not table.find(SelectedPlayers, other)
+			and other.Character
+			and isAlive(other.Character)
+			and isEnemy(other) then
+
+			local head = other.Character:FindFirstChild(SETTING["FOCUS_PART"])
+				or other.Character.PrimaryPart
+
+			if head then
+				local worldDist = (head.Position - camera.CFrame.Position).Magnitude
+				if worldDist <= maxDist then
+					local screenPos, onScreen = camera:WorldToViewportPoint(head.Position)
+					if onScreen then
+						local dist = (Vector2.new(screenPos.X, screenPos.Y) - center).Magnitude
+						if dist < closestDist and hasLineOfSight(head) then
+							closestDist = dist
+							closestHead = head
+						end
+					end
+				end
+			end
+		end
+	end
+
+	-- NPCs
+	if SETTING["TARGET_NPCS"] then
+		for _, npc in ipairs(getNPCs()) do
+			local head = npc:FindFirstChild(SETTING["FOCUS_PART"]) or npc.PrimaryPart
+			if head then
+				local worldDist = (head.Position - camera.CFrame.Position).Magnitude
+				if worldDist <= maxDist then
+					local screenPos, onScreen = camera:WorldToViewportPoint(head.Position)
+					if onScreen then
+						local dist = (Vector2.new(screenPos.X, screenPos.Y) - center).Magnitude
+						if dist < closestDist and hasLineOfSight(head) then
+							closestDist = dist
+							closestHead = head
+						end
+					end
+				end
+			end
+		end
+	end
+
+	return closestHead
+end
+
+---+ [ GUI ] +---
+loadstring(game:HttpGet("https://raw.githubusercontent.com/RedZenXYZ/RedHub/main/Red_GuiScript"))()
+RedGui()
+createPage("AIMBOT")
+
+addToggleState("AIM Assist", function(state)
+	TOGGLE = state
+end)
+
+addToggleState("Auto Fire", function(state)
+	SETTING["AUTO_FIRE"] = state
+end, SETTING["AUTO_FIRE"])
+
+local SETTINGPage = createPage("SETTING")
+
+addToggleState("TEAM Check", function(state)
+	SETTING["USE_TEAMS"] = state
+end, SETTING["USE_TEAMS"])
+
+addToggleState("Target NPCs", function(state)
+	SETTING["TARGET_NPCS"] = state
+end, SETTING["TARGET_NPCS"])
+
+local Raycast = addToggleState("Raycast", function(state)
+	SETTING["RAYCAST"] = state
+end, SETTING["RAYCAST"])
+
+local Index = table.find(Parts, SETTING["FOCUS_PART"]) or 1
+local FocusPartBtn
+FocusPartBtn = addButton("Head", function()
+	Index = Index >= #Parts and 1 or Index + 1
+	FocusPartBtn.Text = Parts[Index]
+	SETTING["FOCUS_PART"] = Parts[Index]
+end)
+
+addTextBox(SETTING["MAX_DISTANCE"], function(val)
+	SETTING["MAX_DISTANCE"] = tonumber(val) or 150
+end)
+
+addTextBox(SETTING["BASE_SENS"], function(value)
+	SETTING["BASE_SENS"] = tonumber(value)
+end, "BASE_SENS")
+
+addTextBox(SETTING["SLOW_SENS"], function(value)
+	SETTING["SLOW_SENS"] = tonumber(value)
+end, "SLOW_SENS")
+
+addTextBox(SETTING["ASSIST_RADIUS"], function(value)
+	SETTING["ASSIST_RADIUS"] = tonumber(value)
+end, "ASSIST_RADIUS")
+
+addTextBox(SETTING["ASSIST_STRENGTH"], function(value)
+	SETTING["ASSIST_STRENGTH"] = tonumber(value)
+end, "ASSIST_STRENGTH")
+
+addTextBox(SETTING["AUTOFIRE_RADIUS"], function(value)
+	SETTING["AUTOFIRE_RADIUS"] = tonumber(value)
+end, "AUTOFIRE_RADIUS")
+
+addButton("Save", function()
+	writefile("AIM_Assist", jsonencode(SETTING))
+	warn("Saved!")
+end)
+
+createPage("Misc")
+-- NPC Folder input: loads the folder, inserts into npcs_table, and saves to file by GameID
+local NPCFolders = addSelected("NPC Foldes")
+for _,path in npcs_table do
+	addInsertSelect(npcs_table, path).Name = path.Name
+end
+
+addTextBox("", function(path)
+	if path == "" then return end
+
+	local folder = GetNPCFolder(path)
+	if folder then
+		table.insert(npcs_table, folder)
+		addInsertSelect(npcs_table, folder, NPCFolders).Name = folder.Name
+		SaveNPCFolder(path)
+	else
+		warn("Invalid NPC folder path: " .. path)
+	end
+end, "Input NPC Folder")
+
+addSelected("Ignore Teams")
+for _, team in game:GetService("Teams"):GetTeams() do
+	local team_name = tostring(team)
+	addInsertSelect(IgnoreTeams, team_name)
+end
+
+local SelectedPlayersList = addSelected("Selected Players")
+for _,plr in Players:GetPlayers() do
+	addInsertSelect(SelectedPlayers, plr).Text = plr.DisplayName .. " (" .. plr.Name .. ")"
+end
+
+Players.PlayerAdded:Connect(function(plr)
+	addInsertSelect(SelectedPlayers, plr, SelectedPlayersList).Text = plr.DisplayName .. " (" .. plr.Name .. ")"
+end)
+Players.PlayerRemoving:Connect(function(plr)
+	local button = SelectedPlayersList.Frame:FindFirstChild(plr.Name)
+	if button then button:Destroy() end
+end)
+
+
+-----+ [ SCRIPT ] +-----
+
+local RadiusCircle = Drawing.new("Circle")
+RadiusCircle.Thickness    = 0.5
+RadiusCircle.Color        = Color3.fromRGB(255, 255, 255)
+RadiusCircle.Transparency = 0.6
+RadiusCircle.Filled       = false
+RadiusCircle.Visible      = true
+RadiusCircle.NumSides     = 64
+
+local AutoFireCircle = Drawing.new("Circle")
+AutoFireCircle.Thickness    = 0.5
+AutoFireCircle.Color        = Color3.fromRGB(255, 80, 80)
+AutoFireCircle.Transparency = 0.6
+AutoFireCircle.Filled       = false
+AutoFireCircle.Visible      = false
+AutoFireCircle.NumSides     = 64
+
+local AIMING = RunService.RenderStepped:Connect(function()
+	local center = Vector2.new(camera.ViewportSize.X / 2, camera.ViewportSize.Y / 2)
+	RadiusCircle.Position = center
+	RadiusCircle.Radius   = SETTING["ASSIST_RADIUS"]
+	RadiusCircle.Visible  = TOGGLE
+
+	if not TOGGLE then return end
+	if not isAlive(player.Character) then return end
+
+	local closestHead = getClosestTarget()
+	if closestHead then
+		getgenv().IsAiming = true
+		local dir = (closestHead.Position - camera.CFrame.Position).Unit
+
+		camera.CFrame = camera.CFrame:Lerp(
+			CFrame.new(camera.CFrame.Position, camera.CFrame.Position + dir),
+			SETTING["ASSIST_STRENGTH"]
+		)
+
+		UserInputService.MouseDeltaSensitivity = SETTING["SLOW_SENS"]
+	else
+		getgenv().IsAiming = false
+		UserInputService.MouseDeltaSensitivity = SETTING["BASE_SENS"]
+	end
+end)
+
+local GameID = game.GameId
+if GameID == 8795154789 then
+	warn("This place has Auto Fire.")
+	local signal = require(game:GetService("ReplicatedStorage"):WaitForChild("SignalManager"))
+
+	SHOOT = function()
+		signal.Fire("FireWeaponMoblie", Enum.UserInputState.Begin)
+	end
+elseif GameID == 6964415405 then
+	local fire = game:GetService("ReplicatedStorage").InputEvents.Fire
+
+	SHOOT = function(position)
+		fire:Fire(position)
+	end
+
+	STOP = function()
+		fire:Fire(false)
+	end
+end
+
+local db = false
+local AUTOFIRE = RunService.RenderStepped:Connect(function()
+	local center = Vector2.new(camera.ViewportSize.X / 2, camera.ViewportSize.Y / 2)
+	AutoFireCircle.Position = center
+	AutoFireCircle.Radius   = SETTING["AUTOFIRE_RADIUS"]
+	AutoFireCircle.Visible  = SETTING["AUTO_FIRE"]
+
+	if SETTING["AUTO_FIRE"] and SHOOT then
+		local closestHead = getClosestTarget()
+		if closestHead then
+			local screenPos, onScreen = camera:WorldToViewportPoint(closestHead.Position)
+			if onScreen then
+				local dist = (Vector2.new(screenPos.X, screenPos.Y) - center).Magnitude
+				if dist <= SETTING["AUTOFIRE_RADIUS"] then
+					db = false
+					SHOOT(closestHead.Position)
+				end
+			end
+		elseif STOP and not db then
+			db = true
+			STOP()
+		end
+	end
+end)
+
+OnKillGui(function()
+	TOGGLE = false
+	if AIMING then AIMING:Disconnect() end
+	if AUTOFIRE then AUTOFIRE:Disconnect() end
+	if RadiusCircle then RadiusCircle:Remove() end
+	if AutoFireCircle then AutoFireCircle:Remove() end
+end)
